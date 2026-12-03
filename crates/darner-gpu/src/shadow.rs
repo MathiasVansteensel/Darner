@@ -12822,8 +12822,14 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     // At most `arena_card_most` on the card's own memory, and while the card has room for it
-    // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
+    // under the copies' line ([`copy_line`]); past that the side shaders see is in the PC's
+    // memory. It was the texture queue's line ([`crate::resource::card_copy_fits`]): on a card
+    // whose textures stand at that line, every arena made after them spilled, and a ray reads
+    // the spilled ones over the bus with every step. A copy on the card is worth more than the
+    // same bytes of textures — the park keeps them whole in the PC's memory and they give way
+    // (`crate::pool` `park_card_target`) — and of no copy is that more true than of these, so
+    // they take the copies' line as the copies of title buffers do.
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len <= copy_line(budget));
     let (staging, data) = CardCpu::allocate(len)?;
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
