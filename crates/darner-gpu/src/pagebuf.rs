@@ -80,7 +80,12 @@
 //! Mode 3:
 //! - copies of title buffers are as in mode 1: only those the card has no
 //!   room for whole are held page by page; a copy the card has room for stays
-//!   whole on the card;
+//!   whole on the card. As of 2026-12-04 one thing of mode 2 is back for
+//!   them: the sweep (`crate::shadow` `paged_sweep`) asks for the tiles of
+//!   copies asked for lately whose memory is in the PC's and that the card
+//!   was never declared to write, and they move to the card while the pool's
+//!   heaps there have room ([`Paged::want_card`]): a copy made when the card
+//!   had no room is not left reading over the bus for good;
 //! - windows that the path of before puts on the card whole stay so; only the
 //!   windows it would make one buffer in the PC's memory, which the card
 //!   reads over the bus (7.6 GB downtown), are held page by page, and with
@@ -1050,12 +1055,14 @@ impl Paged {
     /// - of any other tile without memory: the whole tile, which gets
     ///   memory.
     ///
-    /// In mode 2 ([`two`]) also, of a tile with memory that no list was ever
-    /// declared to write:
-    /// - if the bytes about to go up are zeros and so is the whole tile on the
-    ///   CPU's side: nothing, and the tile gives its memory back;
+    /// Of a tile with memory that no list was ever declared to write, in
+    /// every mode:
     /// - if it was asked to move to the card ([`Paged::want_card`]) and its
     ///   memory is in the PC's: the whole tile, which moves.
+    ///
+    /// In mode 2 ([`two`]) also:
+    /// - if the bytes about to go up are zeros and so is the whole tile on the
+    ///   CPU's side: nothing, and the tile gives its memory back.
     ///
     /// # Safety
     /// `data` must be readable for the buffer's size.
@@ -1064,7 +1071,7 @@ impl Paged {
         unsafe { self.admit_by(ranges, data, two()) }
     }
 
-    /// [`Paged::admit`], in mode 2 if `two`.
+    /// [`Paged::admit`], the zero-giving-back of mode 2 only if `two`.
     ///
     /// # Safety
     /// As [`Paged::admit`].
@@ -1109,7 +1116,10 @@ impl Paged {
                             Verdict::Skip
                         }
                     }
-                    _ if !two || bit(&state.written, tile) || state.at[tile as usize] == NOWHERE => Verdict::Part,
+                    // (The other modes keep a tile with memory for the buffer's life, so a
+                    // tile of theirs moves only when asked to: [`Paged::want_card`].)
+                    _ if !two && !bit(&state.migrate, tile) => Verdict::Part,
+                    _ if bit(&state.written, tile) || state.at[tile as usize] == NOWHERE => Verdict::Part,
                     _ if bit(&state.migrate, tile) => {
                         clear_bit(&mut state.migrate, tile);
                         if bit(&state.card, tile) {
@@ -1176,10 +1186,14 @@ impl Paged {
         out
     }
 
-    /// Mode 2: up to `most` tiles whose memory is in the PC's and that the
+    /// Up to `most` tiles whose memory is in the PC's and that the
     /// card was never declared to write are to move to the card at their next
     /// send. Returned as offsets: the caller marks them changed, so the next
     /// take carries them whole ([`Paged::admit`]). Returns the tiles asked.
+    ///
+    /// Asked of copies held page by page in every mode ([`crate::shadow`
+    /// `paged_sweep`]); the windows written straight into their tiles are
+    /// mode 4's hot pages' (`crate::hotpages`), not this's.
     pub(crate) fn want_card(&self, most: u32) -> (Vec<(usize, usize)>, u32) {
         let mut out: Vec<(usize, usize)> = Vec::new();
         let mut asked = 0u32;

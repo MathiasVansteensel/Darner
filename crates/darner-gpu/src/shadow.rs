@@ -904,10 +904,11 @@ pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
-    // (`DARNER_PAGE_BUFFERS=2`: the copies are held page by page, their tiles on the card in the
-    // pool's heaps there, which no copy count has: without them the room kept would stay at its
-    // most for good, and the textures would never have it.)
-    let paged = if crate::pagebuf::two() { crate::pagebuf::card_heaps() } else { 0 };
+    // (The copies held page by page have their tiles on the card in the pool's heaps there,
+    // which no copy count has: without them the room kept would stay at its most for good, and
+    // the textures would never have it. In mode 2 every copy is paged; in the other modes the
+    // refused ones are, and their tiles come from the pool's heaps on the card too.)
+    let paged = if crate::pagebuf::on() { crate::pagebuf::card_heaps() } else { 0 };
     card_room_kept_of(card_limits().1, card_held().saturating_add(paged), CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
@@ -918,8 +919,9 @@ pub(crate) fn paged_card_most() -> u64 {
     card_limits().1.saturating_add(window_card_most())
 }
 
-/// `DARNER_PAGE_BUFFERS=2`: the copies held page by page, by their title range, for
-/// [`paged_freed`] and [`paged_sweep`].
+/// The copies held page by page, by their title range, for [`paged_freed`] and
+/// [`paged_sweep`] (mode 2: every copy; the other modes: the copies the card had no room
+/// for whole, and the windows written straight into their tiles).
 static PAGED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// `DARNER_PAGE_BUFFERS=4` (`crate::hotpages`): the windows written straight into their tiles
@@ -991,14 +993,25 @@ pub(crate) fn paged_freed(at: u64, len: u64) {
     }
 }
 
-/// `DARNER_PAGE_BUFFERS=2`: once in [`paged_move_frames`] frames, while the card has room for
-/// tiles again (`crate::pagebuf::card_tiles_free`), the tiles in the PC's memory of copies held
-/// page by page that were asked for in the last two frames, and that the card never wrote, are
-/// asked to move to the card: at most [`paged_move_tiles`] a time. They move at their copy's
-/// next send (`crate::pagebuf::Paged::admit`, `Paged::map`).
+/// Once in [`paged_move_frames`] frames, while the card has room for tiles again
+/// (`crate::pagebuf::card_tiles_free`), the tiles in the PC's memory of copies held page by
+/// page that were asked for in the last two frames, and that the card never wrote, are asked
+/// to move to the card: at most [`paged_move_tiles`] a time. They move at their copy's next
+/// send (`crate::pagebuf::Paged::admit`, `Paged::map`).
+///
+/// Mode 2 pages every copy, so the sweep is mode 2's; from mode 3 the copies the card had no
+/// room for whole are paged too, and their tiles in the PC's memory are what a 12 GB card's
+/// shaders read over the bus when the 2 GiB of whole copies ([`card_limits`]) and the pool's
+/// heaps on the card ([`crate::pagebuf` `card_most`]) are full: a copy made when the card had
+/// no room keeps its tiles there for good, although the park's textures give way and room
+/// appears ([`crate::pool` `park_card_target`]). The sweep asks for those the same way. The
+/// windows written straight into their tiles are not asked for here: mode 4's hot pages move
+/// those by what is read (`crate::hotpages`), and a copy that leaves the direct way (a shader
+/// write) joins these sweeps from then on. Mode 1, the prototype, is not asked: as its doc
+/// says, a tile's memory never changes while the buffer lives.
 pub(crate) fn paged_sweep(frame: u64) {
     let every = paged_move_frames();
-    if frame == 0 || every == 0 || !crate::pagebuf::two() || !frame.is_multiple_of(every) {
+    if frame == 0 || every == 0 || !(crate::pagebuf::two() || crate::pagebuf::three()) || !frame.is_multiple_of(every) {
         return;
     }
     let mut left = crate::pagebuf::card_tiles_free().min(paged_move_tiles());
@@ -1018,6 +1031,9 @@ pub(crate) fn paged_sweep(frame: u64) {
         let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) else {
             continue;
         };
+        if !crate::pagebuf::two() && paged.is_direct() {
+            continue;
+        }
         let (ranges, asked) = paged.want_card(left);
         left -= asked.min(left);
         shadow.card_changed_runs(ranges.into_iter());
