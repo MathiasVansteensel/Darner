@@ -244,6 +244,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_HEAP_TWIN", "1"),
     ("DARNER_CBV_ALIGN", "1"),
     ("DARNER_WRITE_SITES", "auto"),
+    // The lists' pooled scratch (a draw's constants and its small tables, written once by the
+    // CPU, read by shaders at every draw) in CPU-mapped card memory (a resizable BAR), at most
+    // 192 MB of it: without it every such read crossed the bus. A discrete NVIDIA card with a
+    // resizable BAR and a 12 GB card's budget or more takes it (DARNER_SCRATCH_CARD=1; =0 off,
+    // =force any card that can map its memory). Measured only in a combined build until now
+    // (#198); the start's log line names it when it is on.
+    ("DARNER_SCRATCH_CARD", "1"),
     // DARNER_ALIAS_SHARE is not a default any more: it removed the device (0x887A0001) at load on
     // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (CodeFloe #226, #230, #242; =0 reached the
     // world every time) for about 2 ms of card time a frame. Set it to 1 to try it.

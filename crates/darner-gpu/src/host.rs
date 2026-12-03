@@ -4438,20 +4438,21 @@ static SPARE_CARD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`, write-only
 /// on CPU, read repeatedly by shaders) use CPU-mapped card memory
 /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR; idea from upstream PR #4332
-/// by mstrmoos). On by default on discrete NVIDIA GPUs with resizable BAR and
-/// at least 12 GiB DXGI VRAM budget; set `DARNER_SCRATCH_CARD=0` to disable
-/// or `=1` to force on any resizable-BAR adapter.
+/// by mstrmoos). `DARNER_SCRATCH_CARD=1` turns it on for discrete NVIDIA
+/// cards with resizable BAR and a 12 GB card's budget or more (such a card's
+/// DXGI budget is 10.5 to 11 GiB, not 12: a 4070 SUPER's was 11,229 MB),
+/// `=force` on any resizable-BAR adapter, `=0` off.
 pub(crate) fn scratch_card(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Off until a run of ours checks it (#198; measured only in a combined build):
         // `=1` turns it on for discrete NVIDIA cards with resizable BAR and at least
-        // 12 GiB, `=force` on any resizable-BAR adapter.
+        // a 12 GB card's budget (10 GiB: a 12 GB card reports 10.5 to 11 GiB, an 8 GB
+        // one about 7.4), `=force` on any resizable-BAR adapter.
         let on = match std::env::var_os("DARNER_SCRATCH_CARD") {
             Some(v) if v == "1" => {
                 host.discrete_nvidia()
                     && host.mapped_card_memory()
-                    && host.video_memory().is_some_and(|v| v[0] >= 12 << 30)
+                    && host.video_memory().is_some_and(|v| v[0] >= 10 << 30)
             }
             Some(v) if v == "force" => host.mapped_card_memory(),
             _ => false,
