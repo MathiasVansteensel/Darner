@@ -111,7 +111,19 @@ const SETTINGS: &[(&str, &str)] = &[
     // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
     // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
     // (96 GB PC) had 12.2 GB of these buffers in shared memory.
-    ("DARNER_PAGE_BUFFERS", "3"),
+    //
+    // Mode 4 (2026-12-04): mode 3 and the hot pages of `crate::hotpages`. The windows mode 3
+    // leaves in the PC's memory the card reads over the bus every frame (downtown had 7.6 GB of
+    // them; a shader's read there is some 6.4 GB/s against the card's own hundreds), which on a
+    // 12 GB card is the largest cost of the bus the frame pays. Every 30 frames the pages read
+    // most (`crate::winreads`, on by itself here) move to tiles on the card, at most 1 GB
+    // (`DARNER_HOT_PAGES_MB`) while the card's use stays 500 MB under its budget
+    // (`DARNER_HOT_PAGES_HEADROOM_MB`), with hysteresis, and they go back first when the texture
+    // queue wants the room: bounded and self-emptying, unlike a bigger whole-window budget. What
+    // the CPU writes in a hot page is sent from its tile in the PC's memory by the next
+    // submission's sends, so the bus carries what changed, not what is read. The line every 600
+    // frames says what it holds and what it saves ("hot pages (DARNER_PAGE_BUFFERS=4): ...").
+    ("DARNER_PAGE_BUFFERS", "4"),
     // Write-watch askings of one submission joined over the gap their measured cost gives, not a
     // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
     // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
