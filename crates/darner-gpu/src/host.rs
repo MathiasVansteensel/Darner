@@ -1061,12 +1061,35 @@ fn textures_let_go() {
 /// Once a second at info: the process's committed memory and the card's
 /// memory in use (for the scene-change benchmark's table): whether they
 /// climb at scene changes, where residency waits pile up.
+///
+/// And the PC's commit charge beside it ([`commit_charge`]), which is what
+/// decides whether a PC needs its page file. Neither figure the log had says
+/// it: "committed" here is the process's private bytes, without the title's
+/// sections (`crate::procmem`); and the `compile memory:` line's "left to
+/// commit" (`GlobalMemoryStatusEx`) counts what an expandable page file can
+/// still grow to. On a 31 GB PC with a 16 GB card (RTX 5070 Ti, Series X,
+/// hardware RT, 2026-12-03), two seconds apart: "left to commit" 33,476 MB,
+/// and a charge of 51,438 MB of a limit of 53,131 MB. The page files grew
+/// from 20,480 to 21,510 MB over the run, and held about 0.3 GB of it
+/// (`Win32_PageFileUsage`): the charge is a promise, not RAM in use. The
+/// charge followed the private bytes, the card's memory with them: from the
+/// menu to the world it rose 13,249 MB while the private bytes rose
+/// 13,296 MB, 10,255 MB of it the card's use.
 fn memory_now(video: Option<[u64; 4]>) {
-    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let mut pi = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: a sized structure the call fills in.
+    let charge = if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
+        let page = pi.PageSize as u64;
+        let bytes = |pages: usize| (pages as u64).saturating_mul(page);
+        commit_charge(bytes(pi.CommitTotal), bytes(pi.CommitLimit), bytes(pi.CommitPeak), bytes(pi.PhysicalTotal))
+    } else {
+        String::new()
+    };
     let [budget, used, _, shared] = video.unwrap_or_default();
     let breakdown = if std::env::var_os("DARNER_CARD_BREAKDOWN").is_some() {
         format!("; {}", crate::resource::breakdown())
@@ -1074,13 +1097,64 @@ fn memory_now(video: Option<[u64; 4]>) {
         String::new()
     };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
         shared >> 20,
+        charge,
         breakdown
     );
+}
+
+/// The PC's commit charge for [`memory_now`], all programs together: what
+/// Windows must back with RAM or the page file now (`total`), its `limit`
+/// (RAM plus the page files as they are now), the most since Windows started
+/// (`peak`, for every program and run since), and the RAM it is set against.
+/// What passes the RAM is what only a page file can back: with none, Windows
+/// refuses commit at the RAM, less what the system holds that is not
+/// pageable.
+fn commit_charge(total: u64, limit: u64, peak: u64, ram: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let past = |b: u64| match b.saturating_sub(ram) {
+        0 => "within the RAM".to_owned(),
+        over => format!("{} MB past the RAM", mb(over)),
+    };
+    format!(
+        "; the PC's commit charge {} MB of a limit of {} MB, against {} MB of RAM ({}; the most since Windows started {} MB, {})",
+        mb(total),
+        mb(limit),
+        mb(ram),
+        past(total),
+        mb(peak),
+        past(peak)
+    )
+}
+
+#[cfg(test)]
+mod commit_charge_tests {
+    use super::commit_charge;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_charge_within_the_ram_says_so() {
+        let line = commit_charge(17_123 * MB, 50_906 * MB, 18_000 * MB, 31_650 * MB);
+        assert_eq!(
+            line,
+            "; the PC's commit charge 17123 MB of a limit of 50906 MB, against 31650 MB of RAM (within the RAM; the most \
+             since Windows started 18000 MB, within the RAM)"
+        );
+    }
+
+    #[test]
+    fn what_passes_the_ram_is_named_now_and_at_its_peak() {
+        let line = commit_charge(30_000 * MB, 34_734 * MB, 32_647 * MB, 32_000 * MB);
+        assert!(line.contains("against 32000 MB of RAM (within the RAM;"), "{line}");
+        assert!(line.ends_with("the most since Windows started 32647 MB, 647 MB past the RAM)"), "{line}");
+        let over = commit_charge(33_000 * MB, 34_734 * MB, 33_000 * MB, 32_000 * MB);
+        assert!(over.contains("(1000 MB past the RAM;"), "{over}");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2482,7 +2556,7 @@ fn create() -> anyhow::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         say_separation_switches();
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -2502,7 +2576,9 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        crate::pool::note_card(host.discrete_nvidia());
+        Ok(host)
     }
 }
 
@@ -18852,6 +18928,13 @@ mod swap_buffers_tests {
     }
 }
 
+/// Where to draw the planes and, when composing, which format to write.
+#[derive(Default)]
+pub(crate) struct PresentComposition {
+    pub(crate) placement: [crate::compose::Placement; 2],
+    pub(crate) output_format: Option<DXGI_FORMAT>,
+}
+
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
 /// are throttled to one a second.
@@ -19992,22 +20075,24 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
-        self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], frame, video)
+        self.present_placed(texture, state, overlay, PresentComposition::default(), frame, video)
     }
 
     /// [`Host::present_planes`] with each plane's source rectangle and place
     /// on the screen (`placement`: the base plane's, the overlay's). A base
     /// plane shown whole with no overlay is copied as it is; anything else
-    /// is drawn by the composer.
+    /// is drawn by the composer. With an explicit output format, a present
+    /// that cannot be composed returns None.
     pub(crate) fn present_placed(
         &self,
         texture: &ID3D12Resource,
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
-        placement: [crate::compose::Placement; 2],
+        composition: PresentComposition,
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        let PresentComposition { placement, output_format } = composition;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
@@ -20033,7 +20118,10 @@ impl Host {
         // 8-bit back buffer under a 10-bit or float scene bands its gradients.
         // A scene the swap chain cannot take as it is (R9G9B9E5) still composes,
         // into half floats.
-        let format = swap_format(desc.Format)
+        if output_format.is_some() && planes.is_none() {
+            return None;
+        }
+        let format = output_format.or_else(|| swap_format(desc.Format))
             .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
         let Some(format) = format else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -20058,6 +20146,12 @@ impl Host {
             };
         }
         let state_u32 = state;
+        let show_base_only = || {
+            if output_format.is_some() {
+                return None;
+            }
+            self.present_planes(texture, state_u32, None, frame, video)
+        };
         let p = presenter.as_mut()?;
         // The present held back for an even pace ([`pace`]) is shown first:
         // this frame's copy goes into the back buffer after it.
@@ -20072,7 +20166,7 @@ impl Host {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return show_base_only();
                 };
                 made
             } else {
@@ -20081,10 +20175,10 @@ impl Host {
             match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
+                    tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return show_base_only();
                 }
             }
         }
@@ -20130,10 +20224,10 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
+                    tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made after resize");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return show_base_only();
                 }
             }
         }
@@ -20231,8 +20325,8 @@ impl Host {
                         drop(back);
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
-                        tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, video);
+                        tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
+                        return show_base_only();
                     }
                     // Once for two planes, once for one plane placed.
                     static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
@@ -20415,7 +20509,7 @@ impl Host {
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
-                list,
+                copy,
                 [width, height],
                 format,
                 (scene, scene_state.0 as u32),
@@ -20491,6 +20585,7 @@ impl Host {
                     && !present_aside::on()
                     && !crate::streamline::swap_chain_proxied()
                     && !crate::streamline::fsr::live_swap_chain()
+                    && !crate::streamline::reflex_active()
             });
             match due {
                 Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),

@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+mod stderr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -501,6 +503,43 @@ fn spawn_library_worker<'scope, 'env>(
     Ok(())
 }
 
+/// `DARNER_PRELOAD_SAVE_EVERY=<seconds>` (default: off, saved once at the end): `into_library`
+/// also saves the host pipeline library every that many seconds while it works, so a pass
+/// stopped by Play now, Quit or a crash keeps what it made and the next start loads those
+/// pipelines instead of making them again. Seconds, not a pipeline count: a save writes the
+/// whole file (1 to 2 GB once warm) however few pipelines were added, so a time bounds the
+/// writing, where a count would write the same file more often through the quick pipelines.
+/// Anything that is not a whole number of seconds, and 0, is off; less than 30 is 30.
+fn save_every_from(value: Option<&str>) -> Option<Duration> {
+    const LEAST_S: u64 = 30;
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
+}
+
+/// Counts a library worker out when its thread ends, however it ends.
+struct WorkerGone<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerGone<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Calls `save` every `every` while any worker is alive (`alive` > 0). The workers go on
+/// adding while it writes (the library's own lock holds their stores for the seconds it
+/// takes), and what a save leaves out the final one at the end takes.
+fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) {
+    let tick = Duration::from_millis(500).min(every);
+    let mut last = Instant::now();
+    while alive.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(tick);
+        if alive.load(Ordering::Acquire) > 0 && last.elapsed() >= every {
+            save();
+            last = Instant::now();
+        }
+    }
+}
+
 /// `darner preload`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
@@ -531,11 +570,14 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, total, dir, alive) = (&count, &made, all.len(), &dir, &alive);
+            alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
+                let _gone = WorkerGone(alive);
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
@@ -545,6 +587,13 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     }
                 });
             })?;
+        }
+        if let Some(every) = save_every {
+            let alive = &alive;
+            std::thread::Builder::new()
+                .name("darner-pipelines-save".into())
+                .spawn_scoped(s, move || save_in_chunks(alive, every, known::keep_library))
+                .context("spawning the library saver")?;
         }
         Ok(())
     })?;
@@ -578,25 +627,60 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Has a process make `these`; how many it made, how it ended if not well,
 /// and the one it had begun and not made (none: it ended between them, or
 /// before it began any).
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>, Option<usize>) {
+fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>, Option<usize>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    let spawned = std::env::current_exe().and_then(|exe| {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
-            .spawn()
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return (0, Some(format!("not started: {e}")), None),
+    };
+    use std::os::windows::process::CommandExt;
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    let mut command = Command::new(exe);
+    command.args(["warm", "--these", &list.join(",")]).creation_flags(IDLE_PRIORITY_CLASS);
+    // Opt in for a local diagnostic. Child output may contain personal paths;
+    // review and redact the one-line diagnostic before sharing it.
+    let capture = std::env::var_os("DARNER_WARM_CAPTURE_STDERR").is_some_and(|v| v == "1");
+    run_child(command, these.len(), capture, LONGEST, each, |pid, why, mut tail| {
+        let bytes = tail.bytes.make_contiguous();
+        let text = String::from_utf8_lossy(bytes);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warm child {pid} ({why}): stderr {}/{} bytes (incomplete={}): {text:?}",
+            bytes.len(), tail.total, tail.incomplete
+        );
+    })
+}
+
+fn run_child(
+    mut command: Command,
+    count: usize,
+    capture_enabled: bool,
+    longest: Duration,
+    mut each: impl FnMut(usize, f64, bool),
+    diagnostic: impl FnOnce(u32, &str, stderr::Tail),
+) -> (usize, Option<String>, Option<usize>) {
+    let capture = capture_enabled.then(stderr::Capture::start).and_then(|result| match result {
+        Ok((capture, write)) => {
+            command.stderr(Stdio::from(write));
+            Some(capture)
+        }
+        Err(e) => {
+            let _ = writeln!(std::io::stderr().lock(), "warm child stderr capture unavailable: {e}");
+            None
+        }
     });
-    // (A process that could not be started made none: it is a failed start, tried again,
-    // not a chunk taken as made.)
+    if capture.is_none() {
+        command.stderr(Stdio::null());
+    }
+    let mut capture = capture;
+    let spawned = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn();
+    // Release the parent's copy of the writer before waiting for any output.
+    drop(command);
     let mut process = match spawned {
         Ok(process) => process,
         Err(e) => return (0, Some(format!("not started: {e}")), None),
     };
+    let pid = process.id();
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         return (0, Some("no output from the process".into()), None);
@@ -608,7 +692,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let mut at = None;
     std::thread::scope(|s| {
         let watchdog = s.spawn(|| {
-            if watchdog_hung(&heard, &over, Duration::from_millis(500), LONGEST) {
+            if watchdog_hung(&heard, &over, Duration::from_millis(500), longest) {
                 hung.store(true, Ordering::Relaxed);
                 let _ = lock(&process).kill();
             }
@@ -632,15 +716,18 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         watchdog.thread().unpark();
     });
     let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return (these.len(), None, None);
+    let tail = capture.as_mut().and_then(stderr::Capture::finish);
+    if status.as_ref().is_ok_and(|s| s.success()) {
+        return (count, None, None);
     }
     let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
+        format!("hung for {} s", longest.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
+    if let Some(tail) = tail {
+        diagnostic(pid, &why, tail);
+    }
     (made, Some(why), at)
 }
 
@@ -667,7 +754,116 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn save_every_is_off_unless_seconds() {
+        use super::save_every_from as f;
+        assert_eq!(f(None), None);
+        assert_eq!(f(Some("")), None);
+        assert_eq!(f(Some("0")), None);
+        assert_eq!(f(Some("soon")), None);
+        assert_eq!(f(Some("-5")), None);
+        assert_eq!(f(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(f(Some("5")), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn chunk_saver_saves_while_workers_live_and_stops_after() {
+        let alive = AtomicUsize::new(1);
+        let saves = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| super::save_in_chunks(&alive, Duration::from_millis(20), || {
+                saves.fetch_add(1, Ordering::Relaxed);
+            }));
+            std::thread::sleep(Duration::from_millis(300));
+            alive.store(0, Ordering::Release);
+        });
+        assert!(saves.load(Ordering::Relaxed) >= 2);
+        let none = AtomicUsize::new(0);
+        super::save_in_chunks(&none, Duration::from_millis(1), || panic!("no workers, no save"));
+    }
+
     use super::*;
+    use std::thread;
+
+    #[test]
+    fn warm_stderr_fixture() {
+        let Some(mode) = std::env::var_os("DARNER_TEST_WARM_STDERR_FIXTURE") else { return };
+        let mode = mode.to_str().unwrap();
+        if matches!(mode, "flood" | "success") {
+            let mut out = std::io::stderr().lock();
+            out.write_all(&[b'x'; 96 * 1024]).unwrap();
+            out.write_all(b"diagnostic\xff\x1b\n").unwrap();
+            out.flush().unwrap();
+            println!("at 42");
+            println!("made 42 0.25 0");
+            std::io::stdout().flush().unwrap();
+        } else if mode == "active" {
+            println!("at 42");
+            std::io::stdout().flush().unwrap();
+        } else if mode == "watchdog" {
+            thread::sleep(Duration::from_secs(12));
+        }
+        std::process::exit(if mode == "success" { 0 } else { 7 });
+    }
+
+    fn fixture(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "warm::tests::warm_stderr_fixture", "--nocapture"])
+            .env("DARNER_TEST_WARM_STDERR_FIXTURE", mode);
+        command
+    }
+
+    #[test]
+    fn drains_large_stderr_without_changing_stdout_protocol() {
+        let mut diagnostic = None;
+        let mut completed = Vec::new();
+        let result = run_child(
+            fixture("flood"), 2, true, Duration::from_secs(8),
+            |n, _, there| completed.push((n, there)),
+            |_, _, tail| diagnostic = Some(tail),
+        );
+        assert_eq!(completed, [(42, false)]);
+        assert_eq!(result.0, 1);
+        assert!(result.1.is_some());
+        assert_eq!(result.2, None);
+        let mut tail = diagnostic.unwrap();
+        assert_eq!(tail.bytes.len(), 8192);
+        assert_eq!(tail.total, 96 * 1024 + b"diagnostic\xff\x1b\n".len() as u64);
+        assert!(tail.bytes.make_contiguous().ends_with(b"diagnostic\xff\x1b\n"));
+        let escaped = format!("{:?}", String::from_utf8_lossy(tail.bytes.make_contiguous()));
+        assert!(!escaped.contains(['\x1b', '\n']));
+    }
+
+    #[test]
+    fn stderr_capture_preserves_exit_classification() {
+        let longest = Duration::from_secs(8);
+        let disabled = run_child(fixture("early"), 1, false, longest, |_, _, _| {}, |_, _, _| panic!());
+        let enabled = run_child(fixture("early"), 1, true, longest, |_, _, _| {}, |_, _, _| {});
+        assert_eq!(enabled, disabled);
+        assert_eq!(after(&[42], enabled.1.is_some(), enabled.2), After::Again);
+
+        let active = run_child(fixture("active"), 1, true, longest, |_, _, _| {}, |_, _, _| {});
+        assert_eq!(after(&[42], active.1.is_some(), active.2), After::Blame(0));
+        let success = run_child(fixture("success"), 1, true, longest, |_, _, _| {}, |_, _, _| panic!());
+        assert_eq!(success, (1, None, None));
+
+        let failed = run_child(
+            Command::new("darner-test-missing-warm-child-b17b89.exe"), 1, true, longest,
+            |_, _, _| {}, |_, _, _| panic!(),
+        );
+        assert!(failed.1.unwrap().starts_with("not started: "));
+    }
+
+    #[test]
+    fn watchdog_still_cancels_silent_child_with_capture_enabled() {
+        let result = run_child(fixture("watchdog"), 1, true, Duration::from_secs(2), |_, _, _| {}, |_, _, _| {});
+        assert_eq!(result, (0, Some("hung for 2 s".into()), None));
+    }
+
 
     /// A pipeline that ended a process stays out under the fingerprint it did
     /// so under, and is tried again under another; lines without one stay out
