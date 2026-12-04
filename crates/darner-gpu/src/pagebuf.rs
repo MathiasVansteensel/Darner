@@ -2425,6 +2425,63 @@ mod tests {
         assert!(other.tile_written(0));
     }
 
+    /// Modes 3 and 4 without a card: a copy paged in the PC's memory keeps every
+    /// tile it was given (zeros again or not), and a tile it was asked to move
+    /// ([`Paged::want_card`]) — and only that — goes up whole and moves; one the
+    /// card was declared to write does not.
+    #[test]
+    fn modes_three_and_four_keep_their_tiles_and_move_the_asked_ones() {
+        let t = TILE as usize;
+        let size = 6 * t;
+        let paged = Paged::new(size as u64, Class::Refused);
+        let mut data = vec![0u8; size];
+        let admit = |data: &[u8], ranges: &[(usize, usize)]| {
+            // SAFETY: `data` is the buffer's size.
+            unsafe { paged.admit_by(ranges, data.as_ptr(), false) }
+        };
+        // Every tile holds something: each gets memory, in the PC's memory.
+        for tile in 0..6 {
+            data[tile * t + 7] = 1;
+        }
+        let (out, plan) = admit(&data, &[(0, size)]);
+        assert_eq!(out, vec![(0, size)]);
+        assert_eq!(plan.fresh, vec![0, 1, 2, 3, 4, 5]);
+        pretend_map(&paged, &plan, false);
+        // The card is declared to write tile 2.
+        assert_eq!(paged.declare_by(2 * t + 8, 2 * t + 16, false), vec![]);
+        // Asked to move: every tile but 2 (written), joined in runs around it.
+        let (ranges, asked) = paged.want_card(16);
+        assert_eq!((ranges.clone(), asked), (vec![(0, 2 * t), (3 * t, size)], 5));
+        // The take: the asked tiles go up whole and move, tile 2 is not in the
+        // ranges, and nothing is unmapped.
+        let (out, plan) = admit(&data, &ranges);
+        assert_eq!(out, vec![(0, 2 * t), (3 * t, size)]);
+        assert_eq!(plan.moves, vec![0, 1, 3, 4, 5]);
+        assert!(plan.unmap.is_empty() && plan.fresh.is_empty());
+        pretend_map(&paged, &plan, false);
+        // On the card now: not asked again, and a later send of a moved tile
+        // goes as it is.
+        assert_eq!(paged.want_card(16).1, 0);
+        let (out, plan) = admit(&data, &[(4 * t + 7, 4 * t + 8)]);
+        assert_eq!((out, plan.is_empty()), (vec![(4 * t + 7, 4 * t + 8)], true));
+        // A tile that is zeros again keeps its memory (mode 3's rule): nothing
+        // is unmapped, and the zeros go up as they are.
+        data[t..2 * t].fill(0);
+        let (out, plan) = admit(&data, &[(t, 2 * t)]);
+        assert_eq!((out, plan.is_empty()), (vec![(t, 2 * t)], true));
+        // A tile asked to move, then declared written before its take: it stays.
+        let other = Paged::new(size as u64, Class::Refused);
+        data.fill(0);
+        data[7] = 1;
+        let (_, plan) = unsafe { other.admit_by(&[(0, t)], data.as_ptr(), false) };
+        pretend_map(&other, &plan, false);
+        assert_eq!(other.want_card(4).1, 1);
+        other.declare_by(0, 8, false);
+        let (out, plan) = unsafe { other.admit_by(&[(0, 8)], data.as_ptr(), false) };
+        assert_eq!((out, plan.is_empty()), (vec![(0, 8)], true));
+        assert!(other.tile_written(0));
+    }
+
     const READ: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0), CBV(b1)"
 cbuffer Part : register(b0) { uint count; uint step; };
